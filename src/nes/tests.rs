@@ -64,3 +64,49 @@ fn frame_and_sound() {
     assert!(audio.iter().all(|s| s.abs() <= 1.));
     assert!(audio.iter().any(|s| s.abs() > 0.01));
 }
+
+#[test]
+fn scroll_registers_share_nametable_bits() {
+    let mut nes = Nes::load(&cartridge()).unwrap();
+    nes.write(0x2000, 0x91);
+    nes.write(0x2006, 0x20);
+    nes.write(0x2006, 0);
+    assert_eq!(nes.ppu.ctrl, 0x90);
+}
+
+#[test]
+fn hd_preserves_native_frame_and_sound() {
+    use super::hd::*;
+    let mut data = cartridge();
+    data[6] = 1;
+    let mut n = Nes::load(&data).unwrap();
+    n.write(0x2006, 0x3f);
+    n.write(0x2006, 0);
+    n.write(0x2007, 0x22);
+    n.write(0x2000, 0x10);
+    n.write(0x2001, 0x1e);
+    let mut atlas = vec![0; BYTES];
+    // Тестовая панорама с различимыми строками без внешнего HD-пака.
+    for (i, px) in atlas[BYTES - 2 * 2048 * 960 * 4..]
+        .chunks_exact_mut(4)
+        .enumerate()
+    {
+        px[0] = (i / 2048) as u8;
+    }
+    let mut large = vec![0; WIDTH * HEIGHT];
+    let mut normal = vec![0; 256 * 240];
+    let mut audio = [0.; 800];
+    n.frame(0, &mut normal, &mut audio);
+    for actors in [false, true] {
+        let mut native = vec![0; 256 * 240];
+        let mut sound = [0.; 800];
+        let pack = Pack {
+            data: &atlas,
+            actors,
+        };
+        n.render(0, &mut native, &mut sound, Some((&pack, &mut large)));
+        assert_eq!(native, normal);
+        assert_eq!(sound, audio);
+        assert_ne!(large[0], large[WIDTH * (HEIGHT - 1)]);
+    }
+}

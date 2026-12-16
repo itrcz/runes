@@ -1,5 +1,5 @@
 //! Минимальный интерфейс SDL2. Все указатели остаются внутри этого модуля.
-use super::nes::Nes;
+use super::nes::{hd, Nes};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 
@@ -25,14 +25,51 @@ struct AudioSpec {
 }
 
 // SDL_Event — объединение размером 56 байт на x64 и arm64.
-// Читаем только тип события и scancode из SDL_KeyboardEvent.
+// Для мыши вместо scancode идут кнопка с флагами, затем координаты x и y.
 #[repr(C, align(8))]
 #[derive(Default)]
 struct Event {
     kind: u32,
-    header: [u32; 3],
+    header: [u32; 2],
+    state: u8,
+    repeat: u8,
+    padding: u16,
     scancode: i32,
     rest: [u32; 9],
+}
+
+// Панель под игровым полем. Используем тот же шрифт, что и в игре.
+fn panel(data: &[u8], mode: u8, style: u8) -> Vec<u32> {
+    let pack = hd::Pack { data, actors: true };
+    let mut pixels = vec![0x102643; 768 * 40];
+    for (x, text) in [
+        (520, if style == 2 { "PANDA" } else { "RELIEF" }),
+        (668, "HD"),
+    ] {
+        for (i, c) in text.bytes().enumerate() {
+            for y in 0..20 {
+                for j in 0..16 {
+                    let ink = pack.glyph((c - b'A' + 10) as usize, j * 2, y * 32 / 20, x == 520);
+                    if ink >> 24 > 100 {
+                        pixels[(y + 10) * 768 + x + i * 16 + j] = ink
+                    }
+                }
+            }
+        }
+    }
+    for y in -12i32..=12 {
+        for x in -24i32..=24 {
+            let d = x - if mode != 0 { 11 } else { -11 };
+            let point = &mut pixels[((20 + y) * 768 + 732 + x) as usize];
+            if (x.abs() - 11).max(0).pow(2) + y * y <= 144 {
+                *point = if mode != 0 { 0x20b978 } else { 0x677383 }
+            }
+            if d * d + y * y <= 81 {
+                *point = 0xffffff
+            }
+        }
+    }
+    pixels
 }
 
 // Единственный список сигнатур для импорта из Windows DLL и системной
@@ -146,11 +183,16 @@ pub fn key(name: &str) -> Option<i32> {
     (code > 0 && code != ESC).then_some(code)
 }
 
-pub fn play(nes: &mut Nes, codes: [i32; 8], title: &str) -> Result<(), String> {
+pub fn play(
+    nes: &mut Nes,
+    codes: [i32; 8],
+    title: &str,
+    atlas: Option<&[u8]>,
+) -> Result<(), String> {
     let title = CString::new(title).map_err(|e| e.to_string())?;
     unsafe {
         SDL_SetMainReady();
-        let result = run(nes, codes, &title);
+        let result = run(nes, codes, &title, atlas);
         // SDL освобождает окно, текстуру и аудиоустройство при завершении.
         SDL_Quit();
         result
@@ -163,10 +205,21 @@ unsafe fn error() -> String {
         .into_owned()
 }
 
-unsafe fn run(nes: &mut Nes, codes: [i32; 8], title: &CStr) -> Result<(), String> {
+unsafe fn run(
+    nes: &mut Nes,
+    codes: [i32; 8],
+    title: &CStr,
+    atlas: Option<&[u8]>,
+) -> Result<(), String> {
     let (mut window, mut renderer) = (null_mut(), null_mut());
     if SDL_Init(0x20 | 0x10) != 0
-        || SDL_CreateWindowAndRenderer(768, 720, 0, &mut window, &mut renderer) != 0
+        || SDL_CreateWindowAndRenderer(
+            768,
+            if atlas.is_some() { 760 } else { 720 },
+            0,
+            &mut window,
+            &mut renderer,
+        ) != 0
     {
         return Err(error());
     }
@@ -175,6 +228,37 @@ unsafe fn run(nes: &mut Nes, codes: [i32; 8], title: &CStr) -> Result<(), String
     if texture.is_null() {
         return Err(error());
     }
+    let hd_texture = if atlas.is_some() {
+        let tex = SDL_CreateTexture(renderer, XRGB8888, 1, hd::WIDTH as i32, hd::HEIGHT as i32);
+        if tex.is_null() {
+            return Err(error());
+        }
+        tex
+    } else {
+        null_mut()
+    };
+    let mut style = 2;
+    let mut mode = if atlas.is_some() { style } else { 0 };
+    let bar = if atlas.is_some() {
+        let t = SDL_CreateTexture(renderer, XRGB8888, 1, 768, 40);
+        if t.is_null() {
+            return Err(error());
+        }
+        t
+    } else {
+        null_mut()
+    };
+    let mut drawn = None;
+    let game_rect = [0i32, 0, 768, 720];
+    let bar_rect = [0i32, 720, 768, 40];
+    let mut large = vec![
+        0u32;
+        if atlas.is_some() {
+            hd::WIDTH * hd::HEIGHT
+        } else {
+            0
+        }
+    ];
     let spec = AudioSpec {
         freq: 48000,
         format: 0x8120,
@@ -197,6 +281,21 @@ unsafe fn run(nes: &mut Nes, codes: [i32; 8], title: &CStr) -> Result<(), String
             match event.kind {
                 QUIT => return Ok(()),
                 KEY_DOWN if event.scancode == ESC => return Ok(()),
+                KEY_DOWN if atlas.is_some() && event.scancode == 58 => {
+                    if event.repeat == 0 {
+                        mode = if mode == 0 { style } else { 0 }
+                    }
+                }
+                0x401 if atlas.is_some() && event.scancode & 255 == 1 && event.rest[1] >= 720 => {
+                    match event.rest[0] {
+                        650..=767 => mode = if mode == 0 { style } else { 0 },
+                        500..=649 if mode != 0 => {
+                            style = 3 - style;
+                            mode = style
+                        }
+                        _ => (),
+                    }
+                }
                 KEY_DOWN => {
                     if let Some(bit) = codes.iter().position(|&c| c == event.scancode) {
                         pressed |= 1 << bit
@@ -218,13 +317,34 @@ unsafe fn run(nes: &mut Nes, codes: [i32; 8], title: &CStr) -> Result<(), String
                 pressed |= 1 << bit
             }
         }
-        nes.frame(pressed, &mut pixels, &mut sound);
+        let (texture, source, pitch) = if mode == 0 {
+            nes.frame(pressed, &mut pixels, &mut sound);
+            (texture, pixels.as_ptr(), 256 * 4)
+        } else {
+            let pack = hd::Pack {
+                data: atlas.unwrap(),
+                actors: mode == 2,
+            };
+            nes.render(pressed, &mut pixels, &mut sound, Some((&pack, &mut large)));
+            (hd_texture, large.as_ptr(), hd::WIDTH as i32 * 4)
+        };
         pressed = 0;
         if SDL_QueueAudio(device, sound.as_ptr(), bytes) != 0
-            || SDL_UpdateTexture(texture, null(), pixels.as_ptr(), 256 * 4) != 0
-            || SDL_RenderCopy(renderer, texture, null(), null()) != 0
+            || SDL_UpdateTexture(texture, null(), source, pitch) != 0
+            || SDL_RenderCopy(renderer, texture, null(), game_rect.as_ptr().cast()) != 0
         {
             return Err(error());
+        }
+        if let Some(data) = atlas {
+            if drawn != Some(mode) {
+                if SDL_UpdateTexture(bar, null(), panel(data, mode, style).as_ptr(), 768 * 4) != 0 {
+                    return Err(error());
+                }
+                drawn = Some(mode);
+            }
+            if SDL_RenderCopy(renderer, bar, null(), bar_rect.as_ptr().cast()) != 0 {
+                return Err(error());
+            }
         }
         if !started && SDL_GetQueuedAudioSize(device) >= 2 * bytes {
             SDL_PauseAudioDevice(device, 0);

@@ -1,6 +1,7 @@
 //! Шина NES, загрузка картриджа и синхронизация процессора, видео и звука.
 mod audio;
 mod cpu;
+pub mod hd;
 mod video;
 use audio::Apu;
 use video::Ppu;
@@ -109,6 +110,15 @@ impl Nes {
         }
     }
     pub fn frame(&mut self, keys: u8, pixels: &mut [u32], sound: &mut [f32]) {
+        self.render(keys, pixels, sound, None)
+    }
+    pub fn render(
+        &mut self,
+        keys: u8,
+        pixels: &mut [u32],
+        sound: &mut [f32],
+        mut hd: Option<(&hd::Pack, &mut [u32])>,
+    ) {
         self.keys = keys;
         let mut sample = 0;
         self.vblank_started = false;
@@ -128,7 +138,11 @@ impl Nes {
             }
             if line < 240 {
                 let i = line as usize * 256;
-                self.ppu.draw(line as usize, &mut pixels[i..i + 256])
+                let row = hd.as_mut().map(|(pack, out)| {
+                    let start = i * hd::SCALE * hd::SCALE;
+                    (*pack, &mut out[start..start + hd::WIDTH * hd::SCALE])
+                });
+                self.ppu.draw(line as usize, &mut pixels[i..i + 256], row)
             }
             while sample < (line as usize + 1) * 800 / 262 {
                 sound[sample] = self.apu.sample();

@@ -1,4 +1,4 @@
-const RGB: [u32; 64] = [
+pub(super) const RGB: [u32; 64] = [
     0x666666, 0x002a88, 0x1412a7, 0x3b00a4, 0x5c007e, 0x6e0040, 0x6c0600, 0x561d00, 0x333500,
     0x0b4800, 0x005200, 0x004f08, 0x00404d, 0, 0, 0, 0xadadad, 0x155fd9, 0x4240ff, 0x7527fe,
     0xa01acc, 0xb71e7b, 0xb53120, 0x994e00, 0x6b6d00, 0x388700, 0x0c9300, 0x008f32, 0x007c8d, 0, 0,
@@ -11,18 +11,20 @@ const RGB: [u32; 64] = [
 pub struct Ppu {
     pub ctrl: u8,
     pub status: u8,
-    mask: u8,
+    pub(super) mask: u8,
     vertical: bool,
     chr: [u8; 8192],
-    vram: [u8; 2048],
-    pal: [u8; 32],
-    oam: [u8; 256],
+    pub(super) vram: [u8; 2048],
+    pub(super) pal: [u8; 32],
+    pub(super) oam: [u8; 256],
     index: u8,
     addr: usize,
     second: bool,
     buffer: u8,
-    sx: usize,
-    sy: usize,
+    pub(super) distance: i32,
+    last_scroll: i32,
+    pub(super) sx: usize,
+    pub(super) sy: usize,
 }
 impl Ppu {
     pub fn new(chr: &[u8], vertical: bool) -> Self {
@@ -39,12 +41,14 @@ impl Ppu {
             addr: 0,
             second: false,
             buffer: 0,
+            distance: 0,
+            last_scroll: 0,
             sx: 0,
             sy: 0,
         }
     }
     // Четыре логических экрана делят два физических блока по 1 КиБ.
-    fn mirror(&self, a: usize) -> usize {
+    pub(super) fn mirror(&self, a: usize) -> usize {
         a & 1023
             | if self.vertical {
                 a & 1024
@@ -112,6 +116,9 @@ impl Ppu {
                 if self.second {
                     self.addr = self.addr & 0x3f00 | b
                 } else {
+                    // PPUADDR и PPUCTRL делят биты выбора экрана. При смене
+                    // экрана игра возвращает строку счёта на первый через $2006.
+                    self.ctrl = (self.ctrl & !3) | (v >> 2 & 3);
                     self.addr = (b & 63) << 8
                 }
                 self.second = !self.second
@@ -129,13 +136,30 @@ impl Ppu {
         }
     }
     // Два битовых слоя тайла дают индекс цвета от 0 до 3.
-    fn pixel(&self, t: usize, x: usize, y: usize) -> usize {
+    pub(super) fn pixel(&self, t: usize, x: usize, y: usize) -> usize {
         let i = t * 16 + (y & 7);
         let bit = 7 - (x & 7);
         ((self.chr[i] >> bit & 1) | ((self.chr[i + 8] >> bit & 1) << 1)) as usize
     }
-    pub fn draw(&mut self, line: usize, out: &mut [u32]) {
+    pub fn draw(
+        &mut self,
+        line: usize,
+        out: &mut [u32],
+        hd: Option<(&super::hd::Pack, &mut [u32])>,
+    ) {
         // Запоминаем непрозрачные точки фона для приоритета спрайтов.
+        // Считаем сдвиг после разделения HUD и уровня. Наматываем прокрутку
+        // через границу двух экранов, даже если HD сейчас выключен.
+        if line == 48 {
+            let pos = self.sx as i32 + 256 * (self.ctrl as i32 & 1);
+            let delta = (pos - self.last_scroll + 256).rem_euclid(512) - 256;
+            if delta.abs() <= 8 && self.mask & 8 != 0 {
+                self.distance = self.distance.wrapping_add(delta)
+            } else {
+                self.distance = 0
+            }
+            self.last_scroll = pos;
+        }
         let mut bg = [false; 256];
         let y = (line + self.sy + (self.ctrl as usize & 2) * 120) % 480;
         for (i, p) in out.iter_mut().enumerate() {
@@ -154,51 +178,59 @@ impl Ppu {
             }
             *p = RGB[self.pal[c] as usize];
         }
-        if self.mask & 16 == 0 {
-            return;
+        let mut back = [0; 256];
+        let mut owner = [0; 256];
+        if hd.is_some() {
+            back.copy_from_slice(out);
         }
-        // Первые восемь спрайтов строки обрабатываем в порядке OAM.
-        let mut taken = [false; 256];
-        let mut count = 0;
-        let h = if self.ctrl & 32 == 0 { 8 } else { 16 };
-        for (id, s) in self.oam.chunks_exact(4).enumerate() {
-            let top = s[0] as usize + 1;
-            if line < top || line >= top + h {
-                continue;
-            }
-            count += 1;
-            if count > 8 {
-                self.status |= 32;
-                break;
-            }
-            let attr = s[2];
-            let mut row = line - top;
-            if attr & 128 != 0 {
-                row = h - 1 - row
-            }
-            let t = s[1] as usize;
-            let tile = if h == 16 {
-                (t & 1) * 256 + (t & 254) + row / 8
-            } else {
-                t + (self.ctrl as usize & 8) * 32
-            };
-            for dx in 0..8 {
-                let i = s[3] as usize + dx;
-                if i >= 256 || taken[i] || (i < 8 && self.mask & 4 == 0) {
+        if self.mask & 16 != 0 {
+            // Первые восемь спрайтов строки обрабатываем в порядке OAM.
+            let mut taken = [false; 256];
+            let mut count = 0;
+            let h = if self.ctrl & 32 == 0 { 8 } else { 16 };
+            for (id, s) in self.oam.chunks_exact(4).enumerate() {
+                let top = s[0] as usize + 1;
+                if line < top || line >= top + h {
                     continue;
                 }
-                let c = self.pixel(tile, if attr & 64 != 0 { 7 - dx } else { dx }, row);
-                if c == 0 {
-                    continue;
+                count += 1;
+                if count > 8 {
+                    self.status |= 32;
+                    break;
                 }
-                taken[i] = true;
-                if id == 0 && bg[i] && i < 255 {
-                    self.status |= 64
+                let attr = s[2];
+                let mut row = line - top;
+                if attr & 128 != 0 {
+                    row = h - 1 - row
                 }
-                if !bg[i] || attr & 32 == 0 {
-                    out[i] = RGB[self.pal[16 + (attr as usize & 3) * 4 + c] as usize]
+                let t = s[1] as usize;
+                let tile = if h == 16 {
+                    (t & 1) * 256 + (t & 254) + row / 8
+                } else {
+                    t + (self.ctrl as usize & 8) * 32
+                };
+                for dx in 0..8 {
+                    let i = s[3] as usize + dx;
+                    if i >= 256 || taken[i] || (i < 8 && self.mask & 4 == 0) {
+                        continue;
+                    }
+                    let c = self.pixel(tile, if attr & 64 != 0 { 7 - dx } else { dx }, row);
+                    if c == 0 {
+                        continue;
+                    }
+                    taken[i] = true;
+                    if id == 0 && bg[i] && i < 255 {
+                        self.status |= 64
+                    }
+                    if !bg[i] || attr & 32 == 0 {
+                        owner[i] = id as u8 + 1;
+                        out[i] = RGB[self.pal[16 + (attr as usize & 3) * 4 + c] as usize]
+                    }
                 }
             }
+        }
+        if let Some((pack, dest)) = hd {
+            pack.line(self, line, out, &back, &owner, dest)
         }
     }
 }

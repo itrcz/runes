@@ -78,10 +78,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         path.file_name().unwrap().to_string_lossy(),
         layout.split_whitespace().nth(3).unwrap()
     );
+    let atlas = fs::read(path.with_extension("hd").join("atlas.bgra"))
+        .ok()
+        .filter(|v| v.len() == nes::hd::BYTES);
     sdl::play(
         &mut game,
         controls(&layout).ok_or("Ошибка назначения клавиш")?,
         &title,
+        atlas.as_deref(),
     )?;
     Ok(())
 }

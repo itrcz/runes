@@ -6,7 +6,25 @@ extern void *load_rom(const uint8_t *, size_t);
 extern void run_frame(void *, uint8_t, uint32_t *, float *);
 static void *nes;
 static _Atomic uint8_t keys, pressed;
-static uint32_t pixels[240 * 256];
+extern size_t hd_bytes(void);
+extern void run_hd(void *, uint8_t, uint32_t *, float *, const void *, uint8_t);
+enum { HD_PIXELS = 1024 * 960 };
+static uint32_t pixels[HD_PIXELS];
+static int scale = 1;
+static NSData *atlas;
+static _Atomic uint8_t mode;
+static NSString *gameTitle;
+static NSSwitch *hdSwitch;
+static NSSegmentedControl *styles;
+static uint8_t selectedStyle = 2;
+static void showMode(NSWindow *window) {
+    window.title = gameTitle;
+    if (!atlas) return;
+    if (mode) selectedStyle = mode;
+    hdSwitch.state = mode ? NSControlStateValueOn : NSControlStateValueOff;
+    styles.selectedSegment = selectedStyle-1;
+    styles.enabled = mode != 0;
+}
 
 // Порядок битов контроллера: A, B, Select, Start, вверх, вниз, влево, вправо.
 static uint8_t codes[8] = {7, 6, 49, 36, 126, 125, 123, 124};
@@ -70,6 +88,35 @@ static NSView *gamePanel(NSPopUpButton *list) {
 @end
 
 @implementation Screen
+- (void)changeHD:(NSControl *)sender {
+    if (sender == styles) selectedStyle = (uint8_t)styles.selectedSegment + 1;
+    mode = hdSwitch.state == NSControlStateValueOn ? selectedStyle : 0;
+    showMode(self.window);
+    [self.window makeFirstResponder:self];
+}
+- (void)addHDControls {
+    NSTitlebarAccessoryViewController *bar = [NSTitlebarAccessoryViewController new];
+    bar.layoutAttribute = NSLayoutAttributeRight;
+    NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0,0,250,28)];
+    styles = [NSSegmentedControl segmentedControlWithLabels:@[@"Рельеф",@"Панда"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeHD:)];
+    styles.controlSize = NSControlSizeSmall;
+    styles.frame = NSMakeRect(0,2,156,24);
+    [panel addSubview:styles];
+    NSTextField *label = [NSTextField labelWithString:@"HD"];
+    label.font = [NSFont boldSystemFontOfSize:12];
+    label.frame = NSMakeRect(165,6,24,17);
+    [panel addSubview:label];
+    hdSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(192,2,45,24)];
+    hdSwitch.target = self;
+    hdSwitch.action = @selector(changeHD:);
+    hdSwitch.toolTip = @"Включить или выключить HD (F1)";
+    [hdSwitch setAccessibilityLabel:@"HD"];
+    [panel addSubview:hdSwitch];
+    bar.view = panel;
+    [self.window addTitlebarAccessoryViewController:bar];
+    showMode(self.window);
+}
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)windowWillClose:(NSNotification *)note { [NSApp terminate:nil]; }
 - (void)windowDidResignKey:(NSNotification *)note { keys = pressed = 0; }
@@ -81,6 +128,10 @@ static uint8_t button(NSEvent *event) {
     return 0;
 }
 - (void)keyDown:(NSEvent *)event {
+    if (atlas && (event.keyCode == 122 || event.keyCode == 50)) {
+        if (!event.isARepeat) { mode = mode ? 0 : selectedStyle; showMode(self.window); }
+        return;
+    }
     if (event.keyCode == 53) [NSApp terminate:nil];
     if (!event.isARepeat) pressed |= button(event);
     keys |= button(event);
@@ -90,11 +141,11 @@ static uint8_t button(NSEvent *event) {
 - (void)drawRect:(NSRect)rect {
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef data = CGDataProviderCreateWithData(NULL, pixels, sizeof pixels, NULL);
-    CGImageRef frame = CGImageCreate(256, 240, 8, 32, 1024, space,
+    CGImageRef frame = CGImageCreate(256 * scale, 240 * scale, 8, 32, 1024 * scale, space,
         kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
         data, NULL, false, kCGRenderingIntentDefault);
     CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    CGContextSetInterpolationQuality(ctx, scale == 1 ? kCGInterpolationNone : kCGInterpolationHigh);
     CGContextDrawImage(ctx, self.bounds, frame);
     CGImageRelease(frame);
     CGDataProviderRelease(data);
@@ -163,17 +214,25 @@ int main(int argc, char **argv) {
         size_t len = fread(rom, 1, sizeof rom, file);
         fclose(file);
         if (!(nes = load_rom(rom, len))) return 1;
+        NSString *base = [NSString stringWithUTF8String:path].stringByDeletingPathExtension;
+        NSString *pack = [[base stringByAppendingPathExtension:@"hd"] stringByAppendingPathComponent:@"atlas.bgra"];
+        atlas = [NSData dataWithContentsOfFile:pack];
+        if (atlas.length != hd_bytes()) atlas = nil;
+        mode = atlas ? selectedStyle : 0;
         NSRect size = NSMakeRect(0, 0, 768, 720);
         NSWindow *window = [[NSWindow alloc] initWithContentRect:size
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
         window.releasedWhenClosed = NO;
-        window.title = [NSString stringWithFormat:@"TinyNES  ·  %@     |     Start: %@    A: %@    B: %@",
+        gameTitle = [NSString stringWithFormat:@"TinyNES  ·  %@     |     Start: %@    A: %@    B: %@",
             [NSString stringWithUTF8String:path].lastPathComponent, keyNames()[keyIndex(codes[3])],
             keyNames()[keyIndex(codes[0])], keyNames()[keyIndex(codes[1])]];
+        if (atlas) gameTitle = [NSString stringWithUTF8String:path].lastPathComponent.stringByDeletingPathExtension;
+        showMode(window);
         Screen *screen = [[Screen alloc] initWithFrame:size];
         window.delegate = (id<NSWindowDelegate>)screen;
         window.contentView = screen;
+        if (atlas) [screen addHDControls];
         [window makeFirstResponder:screen];
         [window center];
         [window makeKeyAndOrderFront:nil];
@@ -186,17 +245,21 @@ int main(int argc, char **argv) {
         dispatch_queue_t worker = dispatch_queue_create("nes.audio", DISPATCH_QUEUE_SERIAL);
         dispatch_set_target_queue(worker, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
         dispatch_semaphore_t ready = dispatch_semaphore_create(1);
-        static uint32_t frame[240 * 256], pending[240 * 256];
+        static uint32_t frame[HD_PIXELS], pending[HD_PIXELS];
         AudioQueueRef queue;
         AudioQueueOutputCallbackBlock fill = ^(AudioQueueRef q, AudioQueueBufferRef b) {
             uint8_t input = atomic_exchange(&pressed, 0) | atomic_load(&keys);
-            run_frame(nes, input, frame, b->mAudioData);
+            uint8_t current = mode;
+            if (current) run_hd(nes, input, frame, b->mAudioData, atlas.bytes, current);
+            else run_frame(nes, input, frame, b->mAudioData);
             b->mAudioDataByteSize = 800 * sizeof(float);
             check(AudioQueueEnqueueBuffer(q, b, 0, NULL));
             if (dispatch_semaphore_wait(ready, DISPATCH_TIME_NOW) == 0) {
-                memcpy(pending, frame, sizeof frame);
+                size_t bytes = (current ? HD_PIXELS : 256 * 240) * sizeof(uint32_t);
+                memcpy(pending, frame, bytes);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    memcpy(pixels, pending, sizeof pixels);
+                    scale = current ? 4 : 1;
+                    memcpy(pixels, pending, bytes);
                     dispatch_semaphore_signal(ready);
                     screen.needsDisplay = YES;
                 });
