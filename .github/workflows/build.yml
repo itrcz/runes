@@ -1,0 +1,42 @@
+name: Build
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Получить исходники
+        run: |
+          git init -q
+          git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Тесты ядра без игровых ROM
+        run: |
+          rustc --edition=2021 --test src/nes/mod.rs -o tests.exe
+          ./tests.exe
+      - name: macOS
+        if: runner.os == 'macOS'
+        run: make
+      - name: Windows
+        if: runner.os == 'Windows'
+        run: rustc --edition=2021 -O -Cpanic=abort src/main.rs -o nes.exe
+      - name: Linux
+        if: runner.os == 'Linux'
+        run: |
+          lib=$(ldconfig -p | awk '/libSDL2-2.0.so.0 / {lib=$NF} END {print lib}')
+          if [ -n "$lib" ]; then
+            mkdir -p build
+            ln -s "$lib" build/libSDL2.so
+            make RUST="rustc --edition=2021 -O -L build"
+          else
+            echo "::warning::SDL2 отсутствует, проверяется только компиляция без линковки"
+            rustc --edition=2021 -O --emit=obj src/main.rs
+          fi

@@ -1,0 +1,18 @@
+# Локальные игры и настройки
+*.[nN][eE][sS]
+*.zip
+*.sav
+*.keys
+
+# Сборка
+/build/
+/target/
+/nes
+/nes-sdl
+*.exe
+*.dll
+*.lib
+*.pdb
+*.a
+*.o
+.DS_Store
