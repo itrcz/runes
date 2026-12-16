@@ -27,6 +27,7 @@ fn read_line() -> io::Result<String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    sdl::load()?;
     let exe = env::current_exe()?;
     let config = exe.with_extension("keys");
     let mut layout = fs::read_to_string(&config).unwrap_or_default();

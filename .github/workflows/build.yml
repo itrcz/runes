@@ -30,13 +30,4 @@ jobs:
         run: rustc --edition=2021 -O -Cpanic=abort src/main.rs -o nes.exe
       - name: Linux
         if: runner.os == 'Linux'
-        run: |
-          lib=$(ldconfig -p | awk '/libSDL2-2.0.so.0 / {lib=$NF} END {print lib}')
-          if [ -n "$lib" ]; then
-            mkdir -p build
-            ln -s "$lib" build/libSDL2.so
-            make RUST="rustc --edition=2021 -O -L build"
-          else
-            echo "::warning::SDL2 отсутствует, проверяется только компиляция без линковки"
-            rustc --edition=2021 -O --emit=obj src/main.rs
-          fi
+        run: make

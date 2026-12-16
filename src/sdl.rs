@@ -35,9 +35,69 @@ struct Event {
     rest: [u32; 9],
 }
 
-#[cfg_attr(windows, link(name = "SDL2", kind = "raw-dylib"))]
-#[cfg_attr(not(windows), link(name = "SDL2"))]
-extern "C" {
+// Единственный список сигнатур для импорта из Windows DLL и системной
+// библиотеки Unix. На Linux для сборки достаточно rustc и компоновщика.
+macro_rules! sdl_api {
+    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
+        #[cfg(windows)]
+        #[link(name = "SDL2", kind = "raw-dylib")]
+        extern "C" { $(fn $name($($arg:$ty),*) $(-> $ret)?;)* }
+
+        #[cfg(unix)]
+        mod dynamic {
+            use super::*;
+            #[cfg_attr(target_os="linux", link(name="dl"))]
+            extern "C" {
+                fn dlopen(file:*const c_char, mode:i32) -> Handle;
+                fn dlsym(handle:Handle, symbol:*const c_char) -> Handle;
+                fn dlerror() -> *const c_char;
+            }
+
+            #[allow(non_snake_case)]
+            pub struct Api {
+                $(pub $name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
+            }
+            pub static SDL: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
+
+            // Библиотека остаётся загруженной до выхода. Проверяем все адреса
+            // до первого вызова, чтобы сразу сообщить о несовместимой версии.
+            pub unsafe fn load() -> Result<Api,String> {
+                #[cfg(target_os="macos")]
+                let file=c"libSDL2.dylib";
+                #[cfg(not(target_os="macos"))]
+                let file=c"libSDL2-2.0.so.0";
+                let lib=dlopen(file.as_ptr(),2);
+                if lib.is_null(){
+                    return Err(CStr::from_ptr(dlerror()).to_string_lossy().into_owned());
+                }
+                Ok(Api {
+                    $($name:{
+                        let address=dlsym(lib,concat!(stringify!($name),"\0").as_ptr().cast());
+                        if address.is_null(){return Err(format!("SDL2: нет функции {}",stringify!($name)))}
+                        std::mem::transmute::<Handle,unsafe extern "C" fn($($ty),*) $(-> $ret)?>(address)
+                    },)*
+                })
+            }
+        }
+        $(
+            #[cfg(unix)]
+            #[allow(non_snake_case)]
+            unsafe fn $name($($arg:$ty),*) $(-> $ret)? {
+                (dynamic::SDL.get().expect("SDL2").$name)($($arg),*)
+            }
+        )*
+    }
+}
+
+pub fn load() -> Result<(), String> {
+    #[cfg(unix)]
+    if dynamic::SDL.get().is_none() {
+        let _ = dynamic::SDL.set(unsafe { dynamic::load()? });
+    }
+    Ok(())
+}
+
+sdl_api! {
     fn SDL_SetMainReady();
     fn SDL_Init(flags: u32) -> i32;
     fn SDL_Quit();
